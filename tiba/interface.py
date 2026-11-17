@@ -1294,7 +1294,6 @@ class TibaInterface:
         dq0 = np.zeros(7)
 
         self.panda.enable_logging(len(Q) + 1000)
-        execution_status = "interrupted"
         try:
             panda.start_controller(ctrl)
             with panda.create_context(frequency=1000) as ctx:
@@ -1311,7 +1310,6 @@ class TibaInterface:
                         if abs(np.max(dq)) < dq_thresh:
                             break
     
-            execution_status = "completed"
         finally:
             try:
                 print("Stopping controller")
@@ -1322,12 +1320,6 @@ class TibaInterface:
                     print("TILT_CHECK_Q:", {"sample": sample,
                           "total": len(dQ), "planned_q": planned,
                           "measured_q": measured}, flush=True)
-                try:
-                    from .execution_diagnostics import save_motion
-                    path = save_motion(panda, Q, dQ, cfg.robot_dt, execution_status)
-                    print("Saved measured execution:", path.resolve())
-                except Exception as exc:
-                    print("Could not save measured execution:", exc)
 
     def handeye_image(self):
         img = Image.fromarray(self.handeye.cam_image)
