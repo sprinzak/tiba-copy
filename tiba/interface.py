@@ -418,8 +418,8 @@ class TibaInterface:
         plot_path="trajectory.png",
         handeye_config_path="panda_eye_hand_calib_eye_on_hand.yaml",
         base_path="./../robots/tiba/settings",
-        drawing_orientation_stiffness=0.7,
-        script_orientation_stiffness=0.7,
+        drawing_orientation_stiffness=1,
+        script_orientation_stiffness=1,
     ):
 
         if not os.path.isdir(base_path):
@@ -1259,6 +1259,12 @@ class TibaInterface:
         Q = motion.Qs
         dQ = motion.dQs
 
+        print("TILT_CHECK_V1:", os.path.abspath(__file__),
+              "samples:", len(dQ), flush=True)
+        diagnostic_samples = {int((len(dQ) - 1) * fraction)
+                              for fraction in (.25, .5, .75)}
+        joint_snapshots = []
+
         print("Moving to initial position")
         self.panda.move_to_joint_position(Q[0])
         self.delay(0.15)
@@ -1288,21 +1294,40 @@ class TibaInterface:
         dq0 = np.zeros(7)
 
         self.panda.enable_logging(len(Q) + 1000)
-        panda.start_controller(ctrl)
-        with panda.create_context(frequency=1000) as ctx:
-            while ctx.ok():
-                if i < len(dQ):
-                    ctrl.set_control(Q[i], dQ[i])
-                    i += 1
-                else:
-                    ctrl.set_control(Q[-1], dq0)
-                    dq = panda.get_state().dq
-                    if abs(np.max(dq)) < dq_thresh:
-                        break
-
-        print("Stopping controller")
-        self.panda.stop_controller()
-        self.panda.disable_logging()
+        execution_status = "interrupted"
+        try:
+            panda.start_controller(ctrl)
+            with panda.create_context(frequency=1000) as ctx:
+                while ctx.ok():
+                    if i < len(dQ):
+                        ctrl.set_control(Q[i], dQ[i])
+                        if i in diagnostic_samples:
+                            joint_snapshots.append((i, list(Q[i]),
+                                                    list(panda.get_state().q)))
+                        i += 1
+                    else:
+                        ctrl.set_control(Q[-1], dq0)
+                        dq = panda.get_state().dq
+                        if abs(np.max(dq)) < dq_thresh:
+                            break
+    
+            execution_status = "completed"
+        finally:
+            try:
+                print("Stopping controller")
+                self.panda.stop_controller()
+                self.panda.disable_logging()
+            finally:
+                for sample, planned, measured in joint_snapshots:
+                    print("TILT_CHECK_Q:", {"sample": sample,
+                          "total": len(dQ), "planned_q": planned,
+                          "measured_q": measured}, flush=True)
+                try:
+                    from .execution_diagnostics import save_motion
+                    path = save_motion(panda, Q, dQ, cfg.robot_dt, execution_status)
+                    print("Saved measured execution:", path.resolve())
+                except Exception as exc:
+                    print("Could not save measured execution:", exc)
 
     def handeye_image(self):
         img = Image.fromarray(self.handeye.cam_image)
@@ -1580,11 +1605,18 @@ class TibaInterface:
         stiff_orn=False,
         script_motion=False,
         tip_frame="tiba_pen_tcp",
+        orientation_stiffness=None,
+        free_roll=False,
     ):
         """Plan trajectories for the robot given in task space as
         a sequence of position and quaternion rotation poses [x, y, z, q_0, q_1, q_2, q_3].
         The trajectory is assumed to be sampled at a frequency of (1.0 / cfg.dt) Hz.
         The result is a joint trajectory sampled at (1.0 / cfg.robot_dt) Hz
+
+        orientation_stiffness: if given (and stiff_orn is False), the orientation
+            weight for this call instead of drawing/script_orientation_stiffness.
+        free_roll: ignore rotation about the pen axis (round pen); the pen's
+            direction is still tracked. See ilqr.free_roll_weights.
         """
 
         if q is None:
@@ -1592,7 +1624,9 @@ class TibaInterface:
 
         precisions = np.ones(6)
         if not stiff_orn:
-            if not script_motion:
+            if orientation_stiffness is not None:
+                precisions[3:] *= orientation_stiffness
+            elif not script_motion:
                 precisions[3:] *= self.drawing_orientation_stiffness
             else:
                 precisions[3:] *= self.script_orientation_stiffness
@@ -1610,7 +1644,9 @@ class TibaInterface:
             weights=precisions,
             get_trajectories=True,
             r=cfg.ilqr_r,
+            free_roll=free_roll,
         )
+        self.last_plan_diagnostic_segments = planner.diagnostic_segments
 
         self.trajectory_status = self.robot.check_cartesian_trajectories(
             linked_trajectories
@@ -2011,7 +2047,12 @@ def _ros_exec_thread(iface, motions, timeout):
                 if iface._exec_stop:
                     break
                 if not woke or not check_resp():
-                    print("ROS exec thread: grasp failed/timed out")
+                    if not woke:
+                        print("ROS exec thread: grasp timed out after %.1f s; "
+                              "no /tiba/qdone response" % timeout)
+                    else:
+                        print("ROS exec thread: grasp rejected by server; "
+                              "response=%r. Check tiba_server logs." % (iface.response,))
                     error = True
                     break
             Qs, dQs = m["Qs"], m["dQs"]
@@ -2023,7 +2064,15 @@ def _ros_exec_thread(iface, motions, timeout):
                 if iface._exec_stop:
                     break
                 if not woke or not check_resp():
-                    print("ROS exec thread: trajectory failed/timed out")
+                    if not woke:
+                        print("ROS exec thread: trajectory timed out after %.1f s "
+                              "(%d samples); no /tiba/qdone response. "
+                              "Check tiba_server logs and ROS connection."
+                              % (timeout, len(Qs)))
+                    else:
+                        print("ROS exec thread: trajectory rejected by server; "
+                              "response=%r. Check tiba_server logs for the "
+                              "controller error." % (iface.response,))
                     error = True
                     break
                 iface.send_msg("exec:trajectory_done")

@@ -2,6 +2,7 @@ from importlib import reload
 from . import config, geom, utils, bezier, svg, spatial
 from . import trajectory_utils as tu
 from . import matplotlyb as ply
+from . import tilt
 from .interface import Motion
 
 from easydict import EasyDict as edict
@@ -12,6 +13,116 @@ import pdb
 
 cfg = config.cfg
 log = config.log
+
+
+
+def split_orientations(paths):
+    """Separate positional columns from optional [tilt, azimuth] in radians.
+
+    A fourth column specifies tilt with azimuth zero; absent orientations
+    become upright when mixed with oriented paths. Never modifies inputs.
+    """
+    positions, orientations = [], []
+    has_orientation = False
+    for path in paths:
+        P = np.asarray(path, dtype=float)
+        if P.ndim != 2 or not len(P) or P.shape[1] not in (2, 3, 4, 5):
+            raise ValueError("Expected nonempty paths with 2 to 5 columns")
+        if not np.all(np.isfinite(P)):
+            raise ValueError("Path values must be finite")
+        positions.append(P[:, :3].copy())
+        o = np.zeros((len(P), 2))
+        if P.shape[1] >= 4:
+            has_orientation = True
+            o[:, 0] = P[:, 3]
+        if P.shape[1] == 5:
+            o[:, 1] = P[:, 4]
+        orientations.append(o)
+    return positions, orientations if has_orientation else None
+
+
+def prepare_draft(paths):
+    """Make implicit azimuth zero explicit before drawing-to-pad rotation."""
+    split_orientations(paths)  # validate before geometric transforms
+    return [np.column_stack([P, np.zeros(len(P))]) if np.shape(P)[1] in (2, 4)
+            else np.asarray(P, dtype=float) for P in paths]
+
+
+def planned_orientations(draft, trajectories):
+    """Transfer fitted draft orientations onto timed drawing strokes."""
+    positions, orientations = split_orientations(draft)
+    if orientations is None or not trajectories:
+        return None
+    return tilt.tilts_for_paths(positions, orientations, trajectories)
+
+
+def complete_orientations(paths, known):
+    """Rotate at a stationary pen-up apex, before descent or renewed contact.
+
+    Extends travel paths in place with a dwell at their highest pad-local Z.
+    Drawing targets are rate-limited independently, so transitions cannot
+    spill into a stroke. Returns orientation arrays matching the new paths.
+    """
+    rate = cfg.angular_velocity
+    if not np.isfinite(rate) or rate <= 0:
+        raise ValueError("Positive angular velocity is required for orientation transitions")
+    if len(paths) != len(known):
+        raise ValueError("One orientation entry is required per path")
+    strokes = []
+    for o in known:
+        if o is None:
+            strokes.append(None)
+        else:
+            limited, report = tilt.limit_rate([o], cfg.dt, np.rad2deg(rate))
+            if report["max_change_deg"] > 1e-6:
+                print("Stroke orientation rate limited; max adjustment %.3g deg"
+                      % report["max_change_deg"])
+            strokes.append(limited[0])
+    result = []
+    for i, (path, o) in enumerate(zip(paths, strokes)):
+        if o is not None:
+            result.append(o)
+            continue
+        P = np.asarray(path, dtype=float)
+        before = next((x[-1] for x in reversed(strokes[:i]) if x is not None), None)
+        after = next((x[0] for x in strokes[i+1:] if x is not None), None)
+        start = before if before is not None else np.array([0., after[1] if after is not None else 0.])
+        end = after if after is not None else np.array([0., start[1]])
+        if np.allclose(start, end, atol=1e-12, rtol=0):
+            result.append(np.tile(start, (len(P), 1)))
+            continue
+        # A quarter of the dwell tips upright, and a quarter tips toward the
+        # next stroke. smoothstep's peak slope is 1.5; reserve 5% rate margin.
+        duration = 6 * max(abs(start[0]), abs(end[0])) / (rate * .95)
+        count = max(5, int(np.ceil(duration / cfg.dt)) + 1)
+        apex = int(np.argmax(P[:, 2]))
+        # Re-time each moving half to stop at the rotation point rather than
+        # inserting an abrupt stop into the middle of a moving trajectory.
+        halves = []
+        for section in (P[:apex+1], P[apex:]):
+            keep = np.r_[True, np.linalg.norm(np.diff(section, axis=0), axis=1) > 1e-12]
+            section = section[keep]
+            if len(section) > 1:
+                planned, _, _ = tu.plan_polylines_time_optimal(
+                    [section], cfg.cartesian_speed, cfg.acceleration_time, tol=1e-4)
+                if not planned:
+                    raise ValueError("Could not plan a stop for pen-up orientation change")
+                section = np.asarray(planned[0])
+            halves.append(section)
+        dwell = np.repeat(P[apex:apex+1], count, axis=0)
+        transition = tilt.fill_tilts(
+            [P[:1], dwell, P[-1:]], [start[None, :], None, end[None, :]])[1]
+        # Discrete sampling/azimuth seams must also meet the rate bound.
+        while tilt.peak_rate_deg_s(transition, cfg.dt) > np.rad2deg(rate) + 1e-6:
+            count *= 2
+            dwell = np.repeat(P[apex:apex+1], count, axis=0)
+            transition = tilt.fill_tilts(
+                [P[:1], dwell, P[-1:]], [start[None, :], None, end[None, :]])[1]
+        ascent, descent = halves[0][:-1], halves[1][1:]
+        paths[i] = np.vstack([ascent, dwell, descent])
+        result.append(np.vstack([np.tile(start, (len(ascent), 1)), transition,
+                                 np.tile(end, (len(descent), 1))]))
+    return result
 
 
 def make_rect_mm(*args):
@@ -84,6 +195,8 @@ class TrajectoryPlanner:
             resample_topp=False,
             sorted=True,
             bezier_split_angle=54,
+            orientation_stiffness=1.0,
+            free_roll=True,
         )
         self.params.update(kwargs)
         try:
@@ -108,6 +221,7 @@ class TrajectoryPlanner:
         self.draft = []
         self.penup_flags = []
         self.src_rect = None
+        self.orientations = None
 
     def load_paths(
         self, path, max_paths=None, dest_rect=None, src_rect=None, select_indices=[]
@@ -129,7 +243,7 @@ class TrajectoryPlanner:
         if dest_rect is not None:
             pad.scaled_box = dest_rect
         paths = pad.fit_to_box(
-            self.draft, src_rect=src_rect, padding=self.padding_mm, penup_mm=0
+            prepare_draft(self.draft), src_rect=src_rect, padding=self.padding_mm, penup_mm=0
         )  # self.penup_mm)
         # print('Paths before', paths)
         paths = [
@@ -191,7 +305,7 @@ class TrajectoryPlanner:
 
         # print("Planning draft with %d paths", len(self.draft))
         draft = self.itiba.pad.fit_to_box(
-            self.draft, src_rect=self.src_rect, padding=self.padding_mm, penup_mm=0.0
+            prepare_draft(self.draft), src_rect=self.src_rect, padding=self.padding_mm, penup_mm=0.0
         )
         log("Resulting fitted draft", len(draft))
         trajectories, self.penup_flags = plan_polylines_and_penups(
@@ -201,7 +315,7 @@ class TrajectoryPlanner:
             accel_time,
             self.penup_mm / 1000,
             trajectory_includes_penup,
-            params,
+            params=params,
             debug=debug,
             get_penup_flags=True,
         )
@@ -215,6 +329,11 @@ class TrajectoryPlanner:
         self.trajectories_2d = adapt_xy([np.array(P)[:, :2] for P in trajectories])
         self.draft_fitted = adapt_xy([np.array(P)[:, :2] for P in draft])
 
+        drawing_paths = [P for P, up in zip(trajectories, self.penup_flags) if not up]
+        orientations = planned_orientations(draft, drawing_paths)
+        self.orientations = (complete_orientations(
+            trajectories, tilt.align_to_flags(orientations, self.penup_flags))
+            if orientations is not None else None)
         self.trajectories = self.itiba.pad.fit_to_frame(trajectories)
         self.trajectories_computed = True
         self.chunk_indices = [0]
@@ -267,7 +386,7 @@ class TrajectoryPlanner:
 
         log("Planning draft with %d paths", len(self.draft))
         draft = self.itiba.pad.fit_to_box(
-            self.draft, src_rect=self.src_rect, padding=self.padding_mm, penup_mm=0.0
+            prepare_draft(self.draft), src_rect=self.src_rect, padding=self.padding_mm, penup_mm=0.0
         )
         log("Resulting fitted draft", len(draft))
         trajectories = plan_polylines(
@@ -278,6 +397,7 @@ class TrajectoryPlanner:
             self.penup_mm / 1000,
             params=params,
         )
+        self.orientations = planned_orientations(draft, trajectories)
         return trajectories
 
     def compute_and_plan(self):
@@ -292,7 +412,10 @@ class TrajectoryPlanner:
         return_to_initial=True,
         q_init=None,
     ):
+        self.trajectories_computed = False
+        self.orientations = None
         params = self.params
+        self.diagnostic_chunks = []
 
         max_speed = cfg.cartesian_speed
         accel_time = cfg.acceleration_time
@@ -331,7 +454,7 @@ class TrajectoryPlanner:
 
         log("Planning draft with %d paths", len(self.draft))
         draft, mat = self.itiba.pad.fit_to_box(
-            self.draft,
+            prepare_draft(self.draft),
             src_rect=self.src_rect,
             padding=self.padding_mm,
             penup_mm=0.0,
@@ -350,6 +473,10 @@ class TrajectoryPlanner:
             self.penup_mm / 1000,
             params=params,
         )
+
+        stroke_orientations = planned_orientations(draft, trajectories)
+        if not trajectories:
+            raise ValueError("Planning produced no drawing trajectories")
 
         # pdb.set_trace()
         # Split into dip chunks
@@ -372,10 +499,21 @@ class TrajectoryPlanner:
         # pdb.set_trace()
         # Add penups within chunks
         chunks = [
-            insert_penups(paths, self.penup_mm / 1000, pen_accel_time)
+            insert_penups(paths, self.penup_mm / 1000, pen_accel_time,
+                          force=stroke_orientations is not None)
             for paths in chunks
             if paths
         ]
+        chunk_orientations = None
+        if stroke_orientations is not None:
+            chunk_orientations = []
+            cursor = 0
+            for paths, flags in chunks:
+                count = sum(not up for up in flags)
+                known = tilt.align_to_flags(stroke_orientations[cursor:cursor+count], flags)
+                chunk_orientations.append([None] + known + [None])
+                cursor += count
+
         # Add approaches
         chunks = [
             append_penups(paths, penups, self.penup_mm / 1000, pen_accel_time)
@@ -390,6 +528,12 @@ class TrajectoryPlanner:
 
         chunk_penups = [chunk[1] for chunk in chunks]
         chunk_paths = [chunk[0] for chunk in chunks]
+
+        if chunk_orientations is not None:
+            chunk_orientations = [complete_orientations(paths, known)
+                                  for paths, known in zip(chunk_paths, chunk_orientations)]
+        self.orientations = (sum(chunk_orientations, [])
+                             if chunk_orientations is not None else None)
 
         # Flattened
         # log("Resulting planned trajectories", len(trajectories))
@@ -409,9 +553,10 @@ class TrajectoryPlanner:
         self.penup_flags = sum(chunk_penups, [])
         chunk_paths = [
             self.itiba.pad.augment_with_pen_orientation(
-                paths, self.itiba.robot, self.itiba.robot.qr
+                paths, self.itiba.robot, self.itiba.robot.qr,
+                orientations=None if chunk_orientations is None else chunk_orientations[i]
             )
-            for paths in chunk_paths
+            for i, paths in enumerate(chunk_paths)
         ]
 
         self.itiba.clear_motions()
@@ -440,12 +585,29 @@ class TrajectoryPlanner:
                     q = self.itiba.get_last_planned_cfg()  # Qs[-1]
                 else:
                     q = q_init
-            Qs, dQs = self.itiba.compute_task_trajectories(chunk, q=q, stiff_orn=False)
+            orientation_options = {}
+            if chunk_orientations is not None:
+                orientation_options = dict(
+                    orientation_stiffness=params.orientation_stiffness,
+                    free_roll=params.free_roll)
+            Qs, dQs = self.itiba.compute_task_trajectories(
+                chunk, q=q, stiff_orn=False, **orientation_options)
+            if chunk_orientations is not None:
+                Qs, dQs, duration_factor = tu.retime_joint_trajectory(
+                    Qs, dQs, robot.qd_lim, robot.qdd_lim)
+                if duration_factor > 1:
+                    print("Oriented chunk %d: locally retimed; total duration increased %.3gx to meet joint "
+                          "velocity/acceleration limits" % (i, duration_factor))
             self.itiba.trajectory_status = robot.check_joint_trajectory(Qs, dQs)
             if not self.itiba.trajectory_status:
                 log("Error computing chunk trajectory")
-                # break
+                break
             self.itiba.motions.append(Motion(Qs, dQs))
+
+            self.diagnostic_chunks.append(dict(
+                positions=Qs, chunk=i,
+                segments=getattr(self.itiba, 'last_plan_diagnostic_segments', []),
+                flags=chunk_penups[i]))
 
         if self.itiba.trajectory_status and return_to_initial and self.itiba.motions:
             # if self.itiba.motions:
@@ -460,9 +622,13 @@ class TrajectoryPlanner:
             if self.itiba.trajectory_status:
                 self.itiba.motions.append(Motion(Qs, dQs))
                 self.trajectories_computed = True
+                self.diagnostic_chunks.append(dict(positions=Qs, chunk="return",
+                                                   segments=[], flags=[]))
             else:
                 log("Error computing return to initial trajectory")
 
+        if self.itiba.trajectory_status and self.itiba.motions:
+            self.trajectories_computed = True
         print("Supposed to plot")
         if not self.itiba.trajectory_status or self.itiba.safe_mode:
             self.itiba.plot_trajectory_stats()
@@ -790,7 +956,14 @@ def plan_thick_resample_bspline(samples, max_speed, accel_time, penup_distance, 
 def plan_thick_resample_bspline_calligraph(
     samples, max_speed, accel_time, penup_distance, params
 ):
-    from calligraph import bspline
+    try:
+        from calligraph import bspline
+    except ModuleNotFoundError as error:
+        if error.name != "calligraph":
+            raise
+        print("Calligraph unavailable: using local B-spline resampling; timing may differ")
+        return plan_thick_resample_bspline(
+            samples, max_speed * 0.5, accel_time, penup_distance, params)
 
     samples = [
         np.hstack([P[:, :2], radius_to_z(params, P[:, 2]).reshape(-1, 1)])
@@ -851,7 +1024,7 @@ def append_penups(paths, penup_flags, penup_distance_m, accel_time):
     return [arrival[:, :3]] + paths + [departure[:, :3]], [True] + penup_flags + [True]
 
 
-def insert_penups(paths, penup_distance, accel_time):
+def insert_penups(paths, penup_distance, accel_time, force=False):
     trajectories = [paths[0]]
     penup_flags = [False]
     if len(paths) > 1:
@@ -859,7 +1032,7 @@ def insert_penups(paths, penup_distance, accel_time):
             P1 = paths[i]
             P2 = paths[i + 1]
             dist = geom.distance(P1[-1], P2[0])
-            if dist > 1e-3:
+            if force or dist > 1e-3:
                 # pdb.set_trace()
                 trajectories.append(
                     tu.lifting_motion(
@@ -886,6 +1059,7 @@ def plan_polylines(
     trajectory_includes_penups=False,
     params={},
 ):
+    samples, _ = split_orientations(samples)
     if samples[0].shape[1] < 3:
         samples = [np.hstack([P, np.zeros((len(P), 1))]) for P in samples]
     # up = np.array([0, 0, penup_distance])
@@ -933,6 +1107,7 @@ def plan_polylines_and_penups(
     """General function to plan a 2d trajectory so it is projected to 3d on the drawing pad
     Does not handle orientation, only position
     """
+    samples, source_orientations = split_orientations(samples)
     # config.progress_text = 'Planning trajectory'
     # config.progress = 0
     # config.progress_max = len(samples)
@@ -976,7 +1151,7 @@ def plan_polylines_and_penups(
             for i in range(len(paths) - 1):
                 P1 = paths[i]
                 P2 = paths[i + 1]
-                if geom.distance(P1[-1], P2[0]) > 2e-3:
+                if source_orientations is not None or geom.distance(P1[-1], P2[0]) > 2e-3:
                     trajectories.append(
                         tu.lifting_motion(
                             P1[-1], P2[0], penup_distance, accel_time=accel_time
@@ -1087,18 +1262,47 @@ def load(path, params):
 
 
 def load_thick_paths(path, bspline=False):
+    """Read drawing JSON; embedded tilt/azimuth columns are in degrees.
+
+    Accepts one path, lists of paths, {"paths": [...]}, legacy points/widths
+    dictionaries and Calligraph groups. Returns radians in columns 3 and 4.
+    """
     strokes = utils.load_json(path)
     if not strokes:
-        return
-    if bspline:
-        chains = [np.array(P) for P in strokes["control_points"]]
-        widths = [np.array(w) for w in strokes["control_widths"]]
+        return []
+    if isinstance(strokes, list):
+        if isinstance(strokes[0][0], (int, float)):
+            strokes = [strokes]
+        entries = [(P, None) for P in strokes]
+    elif "paths" in strokes:
+        entries = [(P, None) for P in strokes["paths"]]
+    elif "groups" in strokes:
+        entries = [(shape["points"], shape.get("stroke_width", 1.0))
+                   for group in strokes["groups"] for shape in group["shapes"]]
     else:
-        chains = [np.array(P) for P in strokes["points"]]
-        widths = [np.array(w) for w in strokes["stroke_widths"]]
-    if not len(widths[0].shape):
-        widths = [np.zeros(len(P)) for P in chains]
-    return [np.hstack([P, w.reshape(-1, 1)]) for P, w in zip(chains, widths)]
+        key, width_key = (("control_points", "control_widths") if bspline
+                          else ("points", "stroke_widths"))
+        chains = strokes[key]
+        widths = strokes.get(width_key, [1.0] * len(chains))
+        if len(chains) != len(widths):
+            raise ValueError("One width profile is required per path")
+        entries = list(zip(chains, widths))
+    paths = []
+    for points, widths in entries:
+        P = np.array(points, dtype=float, copy=True)
+        if P.ndim != 2 or not len(P) or P.shape[1] not in (2, 3, 4, 5):
+            raise ValueError("Drawing paths must have 2 to 5 columns")
+        if P.shape[1] == 2:
+            width = np.asarray(1.0 if widths is None else widths, dtype=float)
+            if width.ndim == 0:
+                width = np.full(len(P), width)
+            if width.shape != (len(P),):
+                raise ValueError("One width is required per point")
+            P = np.column_stack([P, width])
+        P[:, 3:] = np.deg2rad(P[:, 3:])
+        paths.append(P)
+    split_orientations(paths)
+    return paths
 
 
 def load_svg(path, params):

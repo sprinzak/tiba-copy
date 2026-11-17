@@ -25,6 +25,7 @@ import pdb
 from .config import cfg
 from . import trajectory_utils as tu
 from . import geom, utils
+from . import tilt
 
 
 class DrawingPad:
@@ -74,7 +75,8 @@ class DrawingPad:
             return " ".join(v.astype(str))
 
         pad_pose = SE3(self.frame)
-        return {"pad_pos": to_str(pad_pose.t), "pad_rot": to_str(pad_pose.eul())}
+        # URDF origin rpy expects roll/pitch/yaw, not ZYZ Euler angles.
+        return {"pad_pos": to_str(pad_pose.t), "pad_rot": to_str(pad_pose.rpy(order="zyx"))}
 
     def is_valid(self):
         return len(self.points) > 3 and self.box is not None
@@ -133,23 +135,62 @@ class DrawingPad:
         # tcp_frame = tu.align_frame_z(tcp_frame, -z)
         # return np.array(UnitQuaternion(SE3(tcp_frame)))
 
-    def augment_with_pen_orientation(self, trajectories, robot, q):
-        """Augment 3d cartesian trajectories with a fixed pen orientation perpendicular to pad
-        and encoded as a unit quaternion. The orientation is repeated for each trajectory sample"""
+    def get_pen_orientations(self, robot, q, orientation, base=None):
+        """One quaternion [w, x, y, z] per point: the perpendicular pen pose of
+        get_pen_orientation(robot, q), leaned by each [tilt, azimuth] (Nx2,
+        radians, azimuth in pad axes). Tilt 0 gives exactly that pose.
+        `base` can be passed to skip recomputing the perpendicular pose."""
+        if base is None:
+            base = self.get_pen_orientation(robot, q)
+        return tilt_quaternions(base, self.frame[:3, :3], orientation)
+
+    def augment_with_pen_orientation(self, trajectories, robot, q, orientations=None):
+        """Augment 3d cartesian trajectories with a pen orientation encoded as a
+        unit quaternion, giving [x, y, z, qw, qx, qy, qz] per sample.
+
+        orientations=None (original behaviour): a fixed orientation
+        perpendicular to the pad, repeated for each sample.
+        orientations given: one Nx2 [tilt, azimuth] array (radians, azimuth in
+        pad axes) per trajectory, one row per sample; the pen leans per sample
+        (see get_pen_orientations).
+        Like the original, always returns a list of trajectories."""
         orn = self.get_pen_orientation(robot, q)
         compound = True
         if not geom.is_compound(trajectories):
             trajectories = [trajectories]
-        trajectories = [
-            [np.concatenate([pos, orn]) for pos in trajectory]
-            for trajectory in trajectories
-        ]
-        if not compound:
-            return trajectories[0]
-        return trajectories
+            if orientations is not None:
+                orientations = [orientations]
 
-    def fit_to_box(self, S, src_rect=None, padding=0, penup_mm=50.0, get_mat=False):
-        """Fits an input 2d trajectory to the given 2d box"""
+        if orientations is None:
+            trajectories = [
+                [np.concatenate([pos, orn]) for pos in trajectory]
+                for trajectory in trajectories
+            ]
+            if not compound:
+                return trajectories[0]
+            return trajectories
+
+        if len(orientations) != len(trajectories):
+            raise ValueError("%d orientation arrays for %d trajectories"
+                             % (len(orientations), len(trajectories)))
+        if self.frame[2, 2] < 0:
+            print("Warning: pad normal points down in world z; tilt directions may be mirrored")
+        res = []
+        for trajectory, o in zip(trajectories, orientations):
+            if len(o) != len(trajectory):
+                raise ValueError("orientation has %d rows, trajectory %d samples"
+                                 % (len(o), len(trajectory)))
+            quats = self.get_pen_orientations(robot, q, o, base=orn)
+            res.append([np.concatenate([np.asarray(pos)[:3], qq])
+                        for pos, qq in zip(trajectory, quats)])
+        return res
+
+    def fit_to_box(
+        self, S, src_rect=None, padding=0, penup_mm=50.0, get_mat=False
+    ):
+        """Fits an input 2d trajectory to the given 2d box.
+        Azimuth is detected automatically from the fifth column.
+        See fit_to_box_and_augment for the column layout."""
         res = fit_to_box_and_augment(
             S,
             self.scaled_box,
@@ -260,6 +301,15 @@ def fit_to_box_and_augment(
     penup_mm=0.0,
     get_mat=False,
 ):
+    """Map 2d drawing coordinates into `box` (flip y, rotate -90 deg, fit).
+    Columns of each path:
+        [x, y]                  -> [x, y, 0]
+        [x, y, width, ...]      -> x, y transformed, width scaled with the
+                                   drawing, tilt (fourth column) unchanged
+    When present, the fifth column is automatically treated as azimuth in
+    radians and transformed with the drawing (tilt.transform_azimuth).
+    Any columns after azimuth are preserved unchanged.
+    """
     compound = True
     if not geom.is_compound(S):
         S = [S]
@@ -291,7 +341,10 @@ def fit_to_box_and_augment(
         for P in S:
             Q = geom.affine_transform(mat, P[:, :2])
             w = P[:, 2] * scale
-            Sw.append(np.hstack([Q, w.reshape(-1, 1)]))
+            extra = np.array(P[:, 3:], dtype=float)  # e.g. tilt, azimuth
+            if extra.shape[1] >= 2:
+                extra[:, 1] = tilt.transform_azimuth(extra[:, 1], mat)
+            Sw.append(np.hstack([Q, w.reshape(-1, 1), extra]))
         S = Sw
     else:
         S = geom.affine_transform(mat, S)
@@ -314,6 +367,38 @@ def fit_to_box_and_augment(
     if get_mat:
         return res, mat
     return res
+
+
+def _quat_mul(a, b):
+    """Quaternion product a * b, [w, x, y, z]; a may be Nx4, b is one quaternion.
+    Applying a after b, both as rotations in the same (world) axes."""
+    a = np.atleast_2d(a)
+    w1, x1, y1, z1 = a.T
+    w2, x2, y2, z2 = b
+    return np.column_stack([
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+    ])
+
+
+def tilt_quaternions(base, R_pad, orientation):
+    """Lean the perpendicular pen pose `base` ([w, x, y, z], world axes) by
+    each [tilt, azimuth] (Nx2, radians, azimuth in pad axes).
+
+    The pen tips over a hinge lying flat on the pad at right angles to the
+    lean direction: hinge = (-sin az, cos az, 0) in pad axes, rotated into
+    world axes with R_pad (= pad.frame[:3, :3]); it tips by exactly `tilt`.
+    The tip stays where it is and the hand does not twist around the pen.
+    Tilt 0 gives `base`. Returns Nx4 [w, x, y, z].
+    (All results stay on the same side as `base` (q . base = cos(tilt/2) > 0),
+    so no sign fixing is needed.)"""
+    o = np.atleast_2d(np.asarray(orientation, dtype=float))
+    t, az = o[:, 0], o[:, 1]
+    hinge = np.column_stack([-np.sin(az), np.cos(az), np.zeros_like(az)]) @ np.asarray(R_pad).T
+    rot = np.column_stack([np.cos(t / 2), np.sin(t / 2)[:, None] * hinge])
+    return _quat_mul(rot, np.asarray(base, dtype=float))
 
 
 def fit_to_frame(P, frame, offset=0):
