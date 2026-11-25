@@ -1253,6 +1253,29 @@ class TibaInterface:
         self.grasped = self.gripper.read_once().is_grasped
         # print('Grasped:', self.grasped)
 
+    def _move_to_motion_start(self, target):
+        """Approach the first pose slowly; abort if the approach fails."""
+        speed_factor = 0.05
+        print("Moving to initial position; approach speed factor:", speed_factor,
+              "target_q:", list(target), flush=True)
+        try:
+            result = self.panda.move_to_joint_position(target, speed_factor=speed_factor)
+            if result is not None and not result:
+                raise RuntimeError("Initial position move reported failure")
+        except Exception:
+            try:
+                state = self.panda.get_state()
+                fields = ("robot_mode", "current_errors", "last_motion_errors",
+                          "q", "dq", "tau_ext_hat_filtered", "O_F_ext_hat_K",
+                          "joint_collision", "cartesian_collision")
+                print("Initial approach failed; robot state:",
+                      {name: str(getattr(state, name, "unavailable")) for name in fields},
+                      flush=True)
+            except Exception as diagnostic_error:
+                print("Could not read approach failure state:", diagnostic_error, flush=True)
+            raise
+        print("Initial position reached", flush=True)
+
     def _exec_joint_motion(self, motion):
         from panda_py import controllers
 
@@ -1264,9 +1287,10 @@ class TibaInterface:
         diagnostic_samples = {int((len(dQ) - 1) * fraction)
                               for fraction in (.25, .5, .75)}
         joint_snapshots = []
+        measured_q = []
+        execution_status = "interrupted"
 
-        print("Moving to initial position")
-        self.panda.move_to_joint_position(Q[0])
+        self._move_to_motion_start(Q[0])
         self.delay(0.15)
         i = 0
         print("Starting control loop")
@@ -1299,6 +1323,7 @@ class TibaInterface:
             with panda.create_context(frequency=1000) as ctx:
                 while ctx.ok():
                     if i < len(dQ):
+                        measured_q.append(panda.get_state().q)
                         ctrl.set_control(Q[i], dQ[i])
                         if i in diagnostic_samples:
                             joint_snapshots.append((i, list(Q[i]),
@@ -1309,7 +1334,7 @@ class TibaInterface:
                         dq = panda.get_state().dq
                         if abs(np.max(dq)) < dq_thresh:
                             break
-    
+            execution_status = "completed"
         finally:
             try:
                 print("Stopping controller")
@@ -1320,6 +1345,11 @@ class TibaInterface:
                     print("TILT_CHECK_Q:", {"sample": sample,
                           "total": len(dQ), "planned_q": planned,
                           "measured_q": measured}, flush=True)
+                try:
+                    from .execution_log import save_execution
+                    save_execution(Q, dQ, measured_q, cfg.robot_dt, execution_status)
+                except Exception as exc:
+                    print("Could not save execution log:", exc)
 
     def handeye_image(self):
         img = Image.fromarray(self.handeye.cam_image)

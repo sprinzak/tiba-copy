@@ -42,7 +42,7 @@
   <joint name="pad_link" type="fixed">
     <parent link="base"/>
     <child link="drawing_pad"/>
-    <origin rpy="-2.9851037701569503 0.007250223960538461 2.9850997239130814" xyz="0.5624275489713683 -0.0016752251604352578 -0.008170795636139809"/>
+    <origin rpy="0.018761623997304955 -0.9655886046940613 -0.015429844162223701" xyz="0.6996604338124678 0.014927534686963645 0.3030787344285601"/>
   </joint>
   <joint name="tiba_joint_base" type="fixed">
     <parent link="base"/>
@@ -454,7 +454,7 @@
   <link name="tiba_holder_base_link"/>
   <joint name="tiba_debug_tcp" type="fixed">
     <!-- Move origin to one end of the pen holder  -->
-    <origin rpy="0.0 0.0 0.0" xyz="0.085 0.0 -0.001"/>
+    <origin rpy="0.0 0.0 0.0" xyz="0.086 0.0 -0.001"/>
     <parent link="tiba_holder_base_link"/>
     <child link="tiba_debug_tcp_link"/>
   </joint>
@@ -471,14 +471,14 @@
   <joint name="tiba_pen_joint" type="fixed">
     <!-- Find height based on horizontal distance from end to tip of tool -->
     <!-- <origin rpy="0.0 ${theta + pi/2} 0.0" xyz="0.0 0.0 ${-offset}"/> -->
-    <origin rpy="0.0 1.5707963267948966 0.0" xyz="0.0 0.0 0.0"/>
+    <origin rpy="0.0 7.714355293814936 0.0" xyz="0.0018035657525607995 0.0 -0.012833037148100163"/>
     <parent link="tiba_holder_base_link"/>
     <child link="tiba_pen"/>
   </joint>
   <link name="tiba_pen">
     <visual>
       <geometry>
-        <cylinder length="0.17" radius="0.002"/>
+        <cylinder length="0.17004776162162996" radius="0.002"/>
       </geometry>
     </visual>
   </link>
@@ -493,7 +493,7 @@
     </visual>
   </link>
   <joint name="tiba_pen_tcp_joint" type="fixed">
-    <origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.085"/>
+    <origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.08502388081081498"/>
     <parent link="tiba_pen"/>
     <child link="tiba_pen_tcp"/>
   </joint>

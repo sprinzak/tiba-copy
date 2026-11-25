@@ -41,7 +41,7 @@ base_path = "./../robots/dafi/settings"  # tiba for Weizmann
 itiba = interface.TibaInterface(
     init_node="tiba_notebook",
     base_path=base_path,
-    drawing_orientation_stiffness=1.0,
+    drawing_orientation_stiffness=0.00001,
     script_orientation_stiffness=1.0,
 )
 itiba.set_tool(itiba.tools["Probe"])
@@ -81,7 +81,7 @@ def brush_name():
     # return 'Molotow-brush'
     # return 'HK-Calli-med-02'
     # return 'Probe'
-    return "marker"
+    return "zig"
     return "Thin-manifold-01"
     return "Labor-gold-0_0"
     return "Spongie"

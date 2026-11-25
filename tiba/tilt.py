@@ -69,7 +69,8 @@ def transfer_tilt(src_xy, src_o, dst_xy):
     Points are matched by their relative position along the stroke (0 at the
     start, 1 at the end, measured in XY), so the planner may use any number
     of points with any spacing. Tilt and (cleaned) azimuth are interpolated
-    with PCHIP: smooth, never overshoots, exact at the source points.
+    with PCHIP: smooth, never overshoots, exact at the source points. A point
+    given twice with different values switches at that spot.
     Returns Nx2 [tilt, az] with N = len(dst_xy).
     """
     o = clean(src_o)
@@ -77,9 +78,13 @@ def transfer_tilt(src_xy, src_o, dst_xy):
     s_src, s_dst = _arclength(src_xy), _arclength(dst_xy)
     if len(o) == 1 or s_src[-1] <= 0 or s_dst[-1] <= 0:
         return np.repeat(o[:1], n, axis=0)        # a dot: use the first value
-    u_src, keep = np.unique(s_src / s_src[-1], return_index=True)  # drop repeated points
+    # A repeated point means "switch here" (e.g. new azimuth at a corner): keep
+    # both by separating them by a negligible amount, so the change happens at
+    # that spot instead of being spread over the next segment.
+    u_src = s_src / s_src[-1] + 1e-9 * np.arange(len(s_src))
+    u_src = (u_src - u_src[0]) / (u_src[-1] - u_src[0])
     u_dst = s_dst / s_dst[-1]
-    return PchipInterpolator(u_src, o[keep], axis=0)(u_dst)
+    return PchipInterpolator(u_src, o, axis=0)(u_dst)
 
 
 def match_paths(src_paths, dst_paths):
@@ -261,3 +266,64 @@ def transform_azimuth(az, mat):
     A = np.asarray(mat, dtype=float)[:2, :2]
     d = np.column_stack([np.cos(az), np.sin(az)]) @ A.T
     return np.unwrap(np.arctan2(d[:, 1], d[:, 0]))
+
+
+def retime_for_rotation(P, o, dt, max_rate_deg_s=DEFAULT_MAX_RATE_DEG_S, ramp_s=0.3):
+    """Slow a planned stroke down where its orientation turns faster than
+    allowed, instead of letting the orientation lag (limit_rate).
+
+    P: planned samples (N x any columns, e.g. x, y, z), one every dt seconds.
+    o: their orientations (N x 2 [tilt, az], radians).
+    The path is unchanged: the samples are re-spaced in time along it.
+
+    1. Allowed speed, as a fraction k of the planned speed, at every sample:
+       small enough that the pen turns no faster than max_rate_deg_s in the
+       intervals on either side (k = 1 where nothing turns too fast).
+    2. k is smoothed so the pen slows down and speeds up gradually: it may
+       change by at most dt / ramp_s per original sample, and it varies
+       linearly between samples, so the speed never jumps.
+    3. New samples, still one every dt, are placed along the stretched time
+       (computed exactly for the linearly varying speed), interpolating
+       positions and orientations between the old samples.
+
+    Returns (P, o, info). If nothing turns too fast, P and o are returned
+    unchanged. info["added_s"] is the extra time, info["max_stretch"] how
+    many times slower the pen moves at its slowest.
+    """
+    P = np.asarray(P, dtype=float)
+    o = np.array(o, dtype=float)
+    n = len(P)
+    info = {"added_s": 0.0, "max_stretch": 1.0}
+    if n < 2 or max_rate_deg_s is None:
+        return P, o, info
+    o[:, 1] = np.unwrap(o[:, 1])
+    step = 0.95 * np.deg2rad(max_rate_deg_s) * dt       # small safety margin
+    turn = rotation_between(o[:-1], o[1:])               # per interval
+    if np.all(turn <= step):
+        return P, o, info
+    k_int = np.minimum(1.0, step / np.maximum(turn, 1e-15))
+    k = np.ones(n)                                       # allowed speed at each sample
+    k[:-1] = np.minimum(k[:-1], k_int)
+    k[1:] = np.minimum(k[1:], k_int)
+    d = dt / ramp_s                                      # max change of k per sample
+    for i in range(1, n):
+        k[i] = min(k[i], k[i - 1] + d)
+    for i in range(n - 2, -1, -1):
+        k[i] = min(k[i], k[i + 1] + d)
+    # time (in units of dt) to cross each interval with k varying linearly
+    ka, kb = k[:-1], k[1:]
+    dk = kb - ka
+    flat = np.abs(dk) < 1e-12
+    dur = np.where(flat, 1.0 / ka, np.log(kb / ka) / np.where(flat, 1.0, dk))
+    t = np.concatenate([[0.0], np.cumsum(dur)])          # new time of each old sample
+    m = int(np.ceil(t[-1])) + 1
+    tn = np.linspace(0.0, t[-1], m)
+    j = np.clip(np.searchsorted(t, tn, side="right") - 1, 0, n - 2)
+    tau = tn - t[j]
+    u = np.where(flat[j], ka[j] * tau,
+                 ka[j] * (np.exp(dk[j] * tau) - 1) / np.where(flat[j], 1.0, dk[j]))
+    f = np.clip(u, 0.0, 1.0)[:, None]
+    P2 = P[j] * (1 - f) + P[j + 1] * f
+    o2 = o[j] * (1 - f) + o[j + 1] * f
+    info = {"added_s": (m - n) * dt, "max_stretch": float(1.0 / k.min())}
+    return P2, o2, info

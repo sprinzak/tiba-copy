@@ -59,9 +59,12 @@ def planned_orientations(draft, trajectories):
 def complete_orientations(paths, known):
     """Rotate at a stationary pen-up apex, before descent or renewed contact.
 
+    Drawing strokes whose orientation turns faster than the allowed angular
+    velocity are slowed down locally (tilt.retime_for_rotation): the path is
+    unchanged, its samples are re-spaced in time, so the pen points exactly
+    as requested. Such strokes are replaced in `paths` in place.
     Extends travel paths in place with a dwell at their highest pad-local Z.
-    Drawing targets are rate-limited independently, so transitions cannot
-    spill into a stroke. Returns orientation arrays matching the new paths.
+    Returns orientation arrays matching the new paths.
     """
     rate = cfg.angular_velocity
     if not np.isfinite(rate) or rate <= 0:
@@ -69,15 +72,22 @@ def complete_orientations(paths, known):
     if len(paths) != len(known):
         raise ValueError("One orientation entry is required per path")
     strokes = []
-    for o in known:
+    for i, o in enumerate(known):
         if o is None:
             strokes.append(None)
-        else:
-            limited, report = tilt.limit_rate([o], cfg.dt, np.rad2deg(rate))
-            if report["max_change_deg"] > 1e-6:
-                print("Stroke orientation rate limited; max adjustment %.3g deg"
-                      % report["max_change_deg"])
-            strokes.append(limited[0])
+            continue
+        # Local slow-down where the lean turns too fast for the robot
+        P, o, info = tilt.retime_for_rotation(paths[i], o, cfg.dt, np.rad2deg(rate))
+        if info["added_s"] > 0:
+            print("Stroke slowed down for its orientation changes: +%.2f s "
+                  "(up to %.1fx slower locally)" % (info["added_s"], info["max_stretch"]))
+            paths[i] = P
+        # Safety net only: after the slow-down this should change (almost) nothing
+        limited, report = tilt.limit_rate([o], cfg.dt, np.rad2deg(rate))
+        if report["max_change_deg"] > 1e-3:
+            print("Stroke orientation rate limited; max adjustment %.3g deg"
+                  % report["max_change_deg"])
+        strokes.append(limited[0])
     result = []
     for i, (path, o) in enumerate(zip(paths, strokes)):
         if o is not None:

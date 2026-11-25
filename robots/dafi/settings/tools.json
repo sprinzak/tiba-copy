@@ -1,17 +1,45 @@
 {
     "board-marker": {
-      "tip_dist_mm": 70.0,
-      "tip_height_mm": 2.0
+      "tip_dist_mm": 74.0,
+      "tip_height_mm": 2.0,
+      "angle": 15.0
+    },
+    "marker": {
+      "tip_dist_mm": 54.0,
+      "tip_height_mm": 18.0,
+      "angle": 15.0,
+      "range_mm": 0.5,
+      "min_radius_mm": 0.5,
+      "max_radius_mm": 1.5
+    }
+    ,
+      "Artline": {
+      "tip_dist_mm": 71.5,
+      "tip_height_mm": 6.0,
+      "offset_mm": 0.0,
+      "range_mm": 3.0,
+      "min_radius_mm": 0.3,
+      "max_radius_mm": 2.0
+    },
+    "artmate": {
+      "tip_dist_mm": 78.7,
+      "tip_height_mm": 5.0,
+      "angle": 15.0
     },
     "Probe": {
       "tip_dist_mm": 60.0,
       "tip_height_mm": 0.0,
       "angle": 0.0
     },
+    "board-marker": {
+      "tip_dist_mm": 74.0,
+      "tip_height_mm": 2.0,
+      "angle": 15.0
+    },
     "zig": {
-      "tip_dist_mm": 85.0,
+      "tip_dist_mm": 86.0,
       "tip_height_mm": -1.0,
-      "angle": 0.0,
+      "angle": 352.0,
       "offset_mm": 4.5,
       "range_mm": 6.4
     }
