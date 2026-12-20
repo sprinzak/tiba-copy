@@ -1282,11 +1282,6 @@ class TibaInterface:
         Q = motion.Qs
         dQ = motion.dQs
 
-        print("TILT_CHECK_V1:", os.path.abspath(__file__),
-              "samples:", len(dQ), flush=True)
-        diagnostic_samples = {int((len(dQ) - 1) * fraction)
-                              for fraction in (.25, .5, .75)}
-        joint_snapshots = []
         measured_q = []
         execution_status = "interrupted"
 
@@ -1325,9 +1320,6 @@ class TibaInterface:
                     if i < len(dQ):
                         measured_q.append(panda.get_state().q)
                         ctrl.set_control(Q[i], dQ[i])
-                        if i in diagnostic_samples:
-                            joint_snapshots.append((i, list(Q[i]),
-                                                    list(panda.get_state().q)))
                         i += 1
                     else:
                         ctrl.set_control(Q[-1], dq0)
@@ -1341,10 +1333,6 @@ class TibaInterface:
                 self.panda.stop_controller()
                 self.panda.disable_logging()
             finally:
-                for sample, planned, measured in joint_snapshots:
-                    print("TILT_CHECK_Q:", {"sample": sample,
-                          "total": len(dQ), "planned_q": planned,
-                          "measured_q": measured}, flush=True)
                 try:
                     from .execution_log import save_execution
                     save_execution(Q, dQ, measured_q, cfg.robot_dt, execution_status)
