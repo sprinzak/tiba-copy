@@ -197,6 +197,86 @@ def joint_trajectory_time_optimal(Q_, max_speed=None, accel_time=None, tol=0, dt
     # print('dQ1', dQ[-1])
     return list(Q), list(dQ) #result.position), list(result.velocity)
 
+def retime_joint_trajectory(Qs, dQs, velocity_limits, acceleration_limits,
+                           dt=None, margin=0.95):
+    """Locally slow a joint path to meet velocity and acceleration bounds.
+
+    A Hermite interpolant preserves input positions and tangents. Forward and
+    backward passes bound squared path speed, adding braking/recovery only near
+    constrained sections. Half the acceleration budget follows path curvature;
+    half changes path speed. The returned velocities differentiate the retimed
+    positions. Returns (Qs, dQs, total_duration_factor), sampled at dt.
+    Already feasible sampled motion is returned unchanged.
+    """
+    dt = cfg.robot_dt if dt is None else dt
+    Q, V = np.asarray(Qs, dtype=float), np.asarray(dQs, dtype=float)
+    vlim = np.asarray(velocity_limits, dtype=float)
+    alim = np.asarray(acceleration_limits, dtype=float)
+    if (Q.ndim != 2 or Q.shape != V.shape or len(Q) < 2
+            or vlim.shape != (Q.shape[1],) or alim.shape != vlim.shape):
+        raise ValueError("Expected matching joint positions/velocities and per-joint limits")
+    if (not np.all(np.isfinite(Q)) or not np.all(np.isfinite(V))
+            or not np.all(np.isfinite(vlim)) or not np.all(np.isfinite(alim))
+            or np.any(vlim <= 0) or np.any(alim <= 0)
+            or not np.isfinite(dt) or dt <= 0 or not 0 < margin < 1):
+        raise ValueError("Expected finite trajectories and positive timestep/limits")
+    speed_ratio = np.max(np.abs(V) / vlim)
+    accel_ratio = np.max(np.abs(np.diff(V, axis=0) / dt) / alim)
+    if speed_ratio <= 1 and accel_ratio <= 1:
+        return Qs, dQs, 1.0
+    from scipy.interpolate import CubicHermiteSpline
+
+    source = np.arange(len(Q)) * dt
+    path = CubicHermiteSpline(source, Q, V, axis=0)
+    a, b, c, _ = path.c
+    # Exact per-segment bounds: velocity is quadratic, acceleration is linear.
+    end_velocity = (3*a*dt + 2*b)*dt + c
+    turning_time = np.divide(-b, 3*a, out=np.zeros_like(b), where=a != 0)
+    turning_time = np.clip(turning_time, 0, dt)
+    turning_velocity = (3*a*turning_time + 2*b)*turning_time + c
+    peak_v = np.maximum(np.maximum(abs(c), abs(end_velocity)), abs(turning_velocity))
+    peak_a = np.maximum(abs(2*b), abs(6*a*dt + 2*b))
+    # Avoid dividing by zero for stationary joints/segments.
+    peak_v = np.maximum(peak_v, np.finfo(float).tiny)
+    peak_a = np.maximum(peak_a, np.finfo(float).tiny)
+    with np.errstate(over='ignore'):
+        speed_cap = np.minimum(1.0, np.min(margin*vlim/peak_v, axis=1))
+        squared_cap = np.minimum(speed_cap**2,
+                                 np.min(0.5*margin*alim/peak_a, axis=1))
+        path_accel = np.min(0.5*margin*alim/peak_v, axis=1)
+
+    squared_speed = np.ones(len(Q))
+    squared_speed[:-1] = np.minimum(squared_speed[:-1], squared_cap)
+    squared_speed[1:] = np.minimum(squared_speed[1:], squared_cap)
+    for i in range(1, len(Q)):
+        squared_speed[i] = min(squared_speed[i],
+                               squared_speed[i-1] + 2*path_accel[i-1]*dt)
+    for i in range(len(Q)-2, -1, -1):
+        squared_speed[i] = min(squared_speed[i],
+                               squared_speed[i+1] + 2*path_accel[i]*dt)
+
+    speed = np.sqrt(squared_speed)
+    segment_times = 2*dt / (speed[:-1] + speed[1:])
+    times = np.concatenate(([0.0], np.cumsum(segment_times)))
+    steps = int(np.ceil(times[-1] / dt))
+    # Stretch very slightly to end exactly on a robot timestep.
+    rounding_scale = steps*dt / times[-1]
+    output_times = np.arange(steps+1)*dt / rounding_scale
+    indices = np.clip(np.searchsorted(times, output_times, side='right')-1,
+                      0, len(Q)-2)
+    elapsed = np.clip(output_times-times[indices], 0, segment_times[indices])
+    acceleration = np.diff(squared_speed) / (2*dt)
+    samples = (source[indices] + speed[indices]*elapsed
+               + 0.5*acceleration[indices]*elapsed**2)
+    samples = np.clip(samples, source[0], source[-1])
+    samples[0], samples[-1] = source[0], source[-1]
+    local_speed = (speed[indices] + acceleration[indices]*elapsed) / rounding_scale
+    positions = path(samples)
+    positions[0], positions[-1] = Q[0], Q[-1]
+    velocities = path(samples, 1) * local_speed[:, None]
+    return list(positions), list(velocities), steps / (len(Q)-1)
+
+
 def joint_approach(q0, q1, speed=None):
     if speed is None:
         speed = cfg.joint_speed

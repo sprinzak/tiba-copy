@@ -91,6 +91,25 @@ def subsample_polynomial(derivs, subsample=10):
     return list(X), list(dX)
 
 dtype = np.float64
+
+
+def free_roll_weights(weights, quat):
+    """6x6 tracking weights for one pose that IGNORE rotation about the pen axis.
+
+    iLQR's orientation error is a rotation vector in world (robot base) axes.
+    For a round pen, turning the hand around the pen's own axis does not
+    matter, so that component is projected out: the orientation block becomes
+    P diag(w) P with P = I - a a^T, a = the tool z axis of `quat`
+    ([w, x, y, z]). Tilting the pen away from the target still costs as
+    before; spinning around it costs nothing. Position weights are unchanged."""
+    w, x, y, z = quat
+    a = np.array([2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)])
+    a /= np.linalg.norm(a)
+    Q = np.diag(np.asarray(weights, dtype=float))
+    P = np.eye(3) - np.outer(a, a)
+    Q[3:, 3:] = P @ Q[3:, 3:] @ P
+    return Q.astype(dtype)
+
 post_spline = True
 class iLQRPlannerVelocity:
     def __init__(self, urdf_path, q0,
@@ -108,7 +127,9 @@ class iLQRPlannerVelocity:
              weights=np.ones(7),
              rest = 0.1,
              limits=[],
-             get_trajectories=False):
+             get_trajectories=False,
+             free_roll=False):
+        """free_roll=True: ignore rotation about the pen axis (see free_roll_weights)."""
         if (is_number(trajectories[0][0])): # Single trajectory case
             trajectories = [trajectories]
         Q = np.diag(weights).astype(dtype)
@@ -153,6 +174,7 @@ class iLQRPlannerVelocity:
         Qs = []
         dQs = []
         u0_t = np.zeros(nb_control_vars).astype(dtype)
+        self.diagnostic_segments = []
 
         q0 = self.q0
         dq0 = self.dq0
@@ -163,7 +185,9 @@ class iLQRPlannerVelocity:
             timesteps = list(range(len(states)))
             self.rbt.set_conf(q0, dq0, True)
             start = 0
-            keypoints = [PosOrnKeypoint(state[:3], state[3:], Q, i+start) for i, state in enumerate(states)]
+            keypoints = [PosOrnKeypoint(state[:3], state[3:],
+                                        free_roll_weights(weights, state[3:]) if free_roll else Q,
+                                        i+start) for i, state in enumerate(states)]
             horizon = len(timesteps)+start
             cmd_penalties = list(r*np.ones(nb_control_vars))
 
@@ -208,6 +232,9 @@ class iLQRPlannerVelocity:
                 acc = np.diff(np.array(dQ_batch), axis=0)/cfg.dt
                 if np.any(np.abs(acc) > 4):
                     log_error('High acceleration inside trajectory', tindex, traj_types[tindex])
+                    sample, joint = np.unravel_index(np.argmax(np.abs(acc)), acc.shape)
+                    log_error('  Raw peak %.6g rad/s^2, joint %d, local sample %d (%.6g s)'
+                              % (abs(acc[sample, joint]), joint + 1, sample, sample * cfg.dt))
 
                     # print(acc)
                     #pdb.set_trace()
@@ -249,6 +276,8 @@ class iLQRPlannerVelocity:
 
                 Qs.append(Q_batch)
                 dQs.append(dQ_batch)
+                self.diagnostic_segments.append((len(Q_batch), np.asarray(states),
+                                                 traj_types[tindex]))
 
                 # Qs, dQs = subsample_polynomial([Qs, dQs, ddQs], self.subsample)
                 # Qs.append(Qs_batch)

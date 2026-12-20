@@ -8,7 +8,7 @@ import time
 from easydict import EasyDict as edict
 from slimgui import imgui
 from collections import defaultdict
-from tiba import svg, spatial, interface, config, robot, ui, planning, geom, plut
+from tiba import svg, spatial, interface, config, robot, ui, planning, geom, plut, tilt
 import os
 from importlib import reload
 
@@ -18,10 +18,6 @@ from scipy.ndimage import gaussian_filter1d
 import tiba.trajectory_utils as tu
 
 # ROS Setup
-#
-# os.environ["ROS_IPV6"] = "off"
-# os.environ["ROS_MASTER_URI"] = "http://132.76.82.14:11311"  # Running ROS
-
 os.environ["ROS_IPV6"] = "off"
 ROBOT_HOST = "132.76.82.14"
 os.environ["ROS_MASTER_URI"] = "http://%s:11311" % ROBOT_HOST
@@ -45,10 +41,9 @@ base_path = "./../robots/dafi/settings"  # tiba for Weizmann
 itiba = interface.TibaInterface(
     init_node="tiba_notebook",
     base_path=base_path,
-    # drawing_orientation_stiffness=0.01) #0.00001)
     drawing_orientation_stiffness=0.00001,
+    script_orientation_stiffness=1.0,
 )
-# drawing_orientation_stiffness=0.1)
 itiba.set_tool(itiba.tools["Probe"])
 itiba.safe_mode = True
 cfg = config.cfg
@@ -197,14 +192,13 @@ def split_width(P, threshold):
     if type(P) == list:
         return sum([split_width(p, threshold) for p in P], [])
 
-    if P.shape[1] != 3:
-        raise ValueError("Input polyline must be an Nx3 numpy array.")
+    if P.ndim != 2 or P.shape[1] not in (3, 4, 5):
+        raise ValueError("Input polyline must have XY, width and optional tilt/azimuth.")
     segments = []
     current_segment = []
     for point in P:
-        x, y, w = point
-        if w >= threshold:
-            current_segment.append([x, y, w])
+        if point[2] >= threshold:
+            current_segment.append(point.copy())
         else:
             if len(current_segment) >= 2:
                 segments.append(np.array(current_segment))
@@ -335,6 +329,12 @@ def gui():
 
     if ui.imgui_color_button("Home"):
         itiba.goto_joint_position("Home")
+    if ui.imgui_color_button("Open gripper"):
+        itiba.send_msg("exec:ungrasp")
+    imgui.same_line()
+    if ui.imgui_color_button("Close gripper"):
+        itiba.send_msg("exec:grasp")
+
     if ui.imgui_color_button("Plan"):
         plan_current()
 
@@ -394,6 +394,9 @@ def plan_current():
         resample_topp=params.topp,
         topp_tol_mm=1,  # 10,
         plane_offset_mm=params.plane_offset_mm,
+        orientation_stiffness=1.0,
+        # Allow rotation about the pen axis while tracking its direction.
+        free_roll=True,
     )
 
     paths_to_plan = []
@@ -410,7 +413,7 @@ def plan_current():
 
     # Log maximum speed
     for X in planner.trajectories:
-        dX = np.diff(X, axis=1)[:, :3] / cfg.dt
+        dX = np.diff(X[:, :3], axis=0) / cfg.dt
         speed = np.max(np.linalg.norm(dX, axis=1))
         print("MAXSPEED", speed)
 
@@ -506,106 +509,25 @@ def transform_paths(mat, paths):
     s = np.sqrt(np.linalg.det(mat[:2,:2]))
     res = []
     for P in paths:
-        P = np.array(P)
+        P = np.array(P, dtype=float, copy=True)
         P[:, :2] = geom.tsm(mat, P[:, :2])
         if P.shape[1] > 2:
             P[:, 2] *= s
+        if P.shape[1] == 4:
+            P = np.column_stack([P, np.zeros(len(P))])
+        if P.shape[1] == 5:
+            P[:, 4] = tilt.transform_azimuth(P[:, 4], mat)
         res.append(P)
     return res
 
 
 def load_file():
     c = sketch.canvas
-    # name = 'demo_slm_tag_04_CREAM__024.json'
-    # name = 'demo_slm_tag_04_CREAM_s1.2_029.json'
-    # name = 'demo_slm_tag_04_CREAM_s1.2_019.json'
-    # name = 'demo_slm_tag_04_CREAM_s1.2_006.json'
-    # fl = os.path.join(base_path, name)
-    # fl = paths[params.tag_index]
-    # fl = os.path.join(base_path, 'demo_slm_tag_04_CREAM_s1.2_019.json')
-    # fl = '/Users/colormotor/Dropbox/transfer_box/data/roman/reconstructions/demo_slm_gml_01_037.json'
-    # fl = os.path.expanduser(
-    #     "~/Dropbox/transfer_box/data/anna/outputs/demo_slm_anna_02_099.json"
-    # )
-    # fl = os.path.expanduser(
-    #     "~/Dropbox/transfer_box/data/calligraph/outputs/demo_slm_gml_01_045.json"
-    # )
-    # fl = os.path.expanduser(
-    #     "~/Dropbox/transfer_box/data/calligraph/outputs/demo_slm_portrait_01_116.json"
-    # )
-    # fl = os.path.expanduser('~/Dropbox/transfer_box/data/roman/portraits/demo_slm_portrait_01_135.json')
-    # fl = os.path.expanduser('~/Dropbox/transfer_box/data/calligraph/outputs/demo_asia_areafill_01_acal4_n100_s3000_bsp1_lr2.0_mse20.0_001.json')
-    name = "demo_asia_areafill_01_acal3_n300_s100_bsp1_lr1.5_mse10.0_001"
-    name = "demo_asia_iterative_stroke_01__sds_053"
-    name = "demo_asia_iterative_stroke_01__sds_099"
-    name = "demo_asia_iterative_stroke_01__sds_100"
-    name = "demo_asia_iterative_stroke_01__sds_101"
-    name = "demo_slm_portrait_01_135"
-    name = "demo_area_fill_01_G_abl-x_001"
-    name = "demo_slm_study_portraits__sds_033"
-    name = "demo_slm_study_portraits__sds_032"
-    name = "demo_slm_study_portraits__sds_036"
-    # name = 'demo_slm_study_portraits__sds_070'
-    # name = 'demo_slm_study_portraits__sds_074'
-    # name = 'demo_slm_study_portraits__sdsLM-226_004'
-    # name = 'demo_slm_study_portraits__sdsLM-226_005'
-    # name = 'demo_slm_study_portraits__sdsAF-220_002'
-
-    name = "demo_slm_study_portraits__sdsAM-217_002"
-    name = "demo_asia_iterative_stroke_01__sds_108"
-    name = "demo_asia_iterative_stroke_01__sds_099"
-
-    # name = 'demo_slm_study_portraits__sdsLF-241_003'
-    # name = 'demo_slm_study_portraits__sdsBF-039_001'
-
-    # name = 'demo_bspline_different_inits_f_stl200.0_p4_s100.0_t0.5_sds_tsp_001'
-    # name = 'demo_bspline_different_inits__clip_hilbert_001'
-
-    # name = "repro_area_81_A_abl-x_001"
-    # #name = 'demo_asia_areafill_01_acal3_n150_s10_bsp1_lr1.5_mse10.0_001'
-    # #name = 'demo_asia_areafill_01_zcal2_s0_bsp1_lr1.0_abl-x_001'
-    # name = "demo_asia_areafill_01_G_abl-x_047"  # Write
-    # name = "demo_asia_areafill_01_G_abl-x_045"  # Calli
-    # name = "demo_asia_areafill_01_G_abl-x_055"
-    # name = 'demo_slm_study_portraits__sds_002'
-    # name = 'demo_slm_study_portraits__sds_006'
-    # name = 'demo_slm_study_portraits__sds_007'
-    # name = 'demo_slm_study_portraits__sds_021'
-    # name = 'demo_slm_study_portraits__sds_022'
-    # name = 'demo_slm_study_portraits__sds_025'
-
-    # name = 'demo_asia_iterative_dog_steps__sds_001'
-    # name = 'demo_asia_areafill_01_acal3_n150_s0_bsp0_lr1.5_mse5.0_001'
-    # name = 'demo_asia_areafill_01_acal3_n150_s0_bsp1_lr2.0_mse10.0_001'
-    # name = 'demo_asia_areafill_01_G_abl-x_046'
-
-    # name = 'demo_asia_areafill_01_R_abl-x_007'
-
-    # name = 'demo_asia_iterative_stroke_01_bach1_CLIPAG_music2_200.0_s600.0_new_sds_001'
-    # name = 'demo_asia_areafill_01_music2_n300_s10_bsp1_lr1.5_mse20.0_001'
-    # name = 'demo_bspline_strokes_mediapipe_01__sds_020'
-    # name = 'demo_bspline_different_inits__sds_001'
-    # name = 'demo_asia_areafill_comp_M_d5_s30.0_007'
-    # name = 'demo_asia_areafill_comp_M_d5_s100.0_001'
-    # name = 'demo_asia_areafill_comp_M_d5_s10.0_007'
-    # name = 'demo_bspline_different_inits_f_stl0.0_p3_s100000.0_t0.5_sds_tsp_001'
 
     # name = "demo_slm_gml_01_048"
-    # name = 'demo_asia_iterative_stroke_01_bach1_CLIPAG_music2_200.0_s600.0_new_sds_001'
-    # fl = os.path.expanduser(f'~/Dropbox/transfer_box/data/calligraph/outputs/{name}.json')
-    # name = 'ben_demo_asia_areafill_01_zcal2_n150_s500_bsp1_lr1.5_mse10.0_abl-x_001'
-    # name = 'ben_demo_asia_areafill_01_acal5_n150_s500_bsp1_lr1.5_mse10.0_abl-x_001'
-    # fl = os.path.expanduser(
-    #     f"~/Dropbox/transfer_box/data/calligraph/outputs/{name}.json"
-    # )
-    fl = '/home/danielsp/Downloads/repro_area_12_R_abl-x_001.json'
-    # fl = './tiba.svg'
-    # name = "bez5"
-    # fl = os.path.expanduser(
-    #     f"~/Dropbox/develop_box/py5sketches/drawlab_vectorize/{name}.bez"
-    # )
-
-    # fl = os.path.expanduser(f"~/Dropbox/images/manifold3/manifold2.svg")
+    fl = os.path.abspath(os.path.join(
+        os.path.dirname(__file__), "..", "data", "zigzag.json"
+    ))
     state.file = fl
 
     if "slm" in fl:
@@ -630,39 +552,33 @@ def load_file():
         mat = geom.rect_in_rect_transform(src_rect, dst_rect)
         mat = geom.trans_2d([params.px, params.py]) @ mat
         scale = np.sqrt(np.linalg.det(mat[:2,:2]))
-        use_bspline = not params.topp
-        if use_bspline:
-            trajectories = diffvg_utils.load_stroke_control_points(
-                fl, default_cls="DynamicBSpline"
-            )
-        else:
-            trajectories = diffvg_utils.sample_strokes(fl, default_cls="DynamicBSpline")
+        # Plain arrays/{paths: ...} are polylines; grouped drawings and
+        # control_points dictionaries contain B-spline control points.
+        import json
+        with open(fl) as stream:
+            drawing = json.load(stream)
+        is_spline = isinstance(drawing, dict) and (
+            "groups" in drawing or "control_points" in drawing)
+        use_bspline = is_spline and not params.topp
+        trajectories = planning.load_thick_paths(fl, bspline=is_spline)
+        if not trajectories:
+            raise ValueError("Drawing contains no paths")
+        if is_spline and not use_bspline:
+            trajectories = [tu.bspline_samples(P, len(P) * 20, 5) for P in trajectories]
 
         init_box = geom.bounding_box([P[:, :2] for P in trajectories])
         print(init_box)
         m = geom.rect_in_rect_transform(init_box, src_rect)
         trajectories = transform_paths(m, trajectories)
 
-        trajs = []
-
-        for P in trajectories:
-            P = np.array(P)
-            P[:, :2] = geom.tsm(mat, P[:, :2])
-
-            if P.shape[1] < 3:
-                P = np.hstack([P, np.ones((len(P), 1))])
-            P[:, 2] *= scale
-            trajs.append(P)
-
-        state.trajectory_type = "bspline"
+        trajs = transform_paths(mat, trajectories)
         if use_bspline:
+            state.trajectory_type = "bspline"
             state.trajectories = trajs
         else:
-            state.trajectories = []  # split_width(trajs, 0.1)
-            for traj in split_width(trajs, 0.25):
-                parts = [Q for Q in split_by_angle(traj, 150) if len(Q) > 1]
-                state.trajectories += parts
             state.trajectory_type = "poly"
+            state.trajectories = [part for traj in split_width(trajs, 0.25)
+                                  for part in split_by_angle(traj, 150) if len(part) > 1]
     # state.trajectories = split_width(state.trajectories, 0.1)
     state.viz_trajectories = []
 

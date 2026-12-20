@@ -1,8 +1,8 @@
 {
     "params": {
         "alpha": 0.0,
-        "scale": 0.8870000243186951,
-        "px": 1.0,
+        "scale": 0.9139999747276306,
+        "px": 3.003999948501587,
         "py": 1.0,
         "spline_subd": 5,
         "dip_distance": 2.2239999771118164,
@@ -13,7 +13,7 @@
         "calibrate_camera": false,
         "testing": {
             "calibrate_viz": false,
-            "no_dip": false,
+            "no_dip": true,
             "active": false,
             "pos_x": 10.0,
             "pos_y": 10.0,

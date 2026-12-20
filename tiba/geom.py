@@ -386,6 +386,18 @@ def rect_to_rect_transform(src, dst):
 
 def rect_in_rect_transform(src, dst, padding=0., axis=None):
     ''' Return homogeneous transformation matrix that fits src rect into dst'''
+    size = np.asarray(rect_size(src), dtype=float)
+    if np.any(size == 0):
+        # Lines have one zero extent: fit using the other extent, then
+        # center both axes. A point needs translation only.
+        target = pad_rect(dst, padding)
+        target_size = np.asarray(rect_size(target), dtype=float)
+        active = size != 0
+        scale = 1.0
+        if np.any(active):
+            scale = np.min(np.abs(target_size[active] / size[active]))
+        return (trans_2d(rect_center(target)) @ scaling_2d([scale, scale])
+                @ trans_2d(-np.asarray(rect_center(src))))
     fitted = rect_in_rect(src, dst, padding, axis)
 
     cenp_src = rect_center(src)
